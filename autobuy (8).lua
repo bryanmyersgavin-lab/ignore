@@ -276,24 +276,43 @@ local function getCatalog()
     log(("catalog built: %d emotes, %d swords, %d explosions"):format(counts.Emote, counts.Sword, counts.Explosion))
     return catalog
 end
-local Rap = { cache = {} }
-function Rap.get(typ, name)
+-- The game's RAP lookup can yield forever on some servers. It always runs on its own thread, so
+-- callers get nil ("unknown") instead of freezing. The UI never waits; the buyer passes a timeout.
+local Rap = { cache = {}, jobs = {}, stalledUntil = 0 }
+
+local function fetchRap(typ, name)
     if not Rap.controller then
-        pcall(function()
-            Rap.client = require(ReplicatedStorage.Shared.Inventory).Client
-            Rap.controller = require(ReplicatedStorage.Controllers.Trading.RAPController)
-        end)
-        if not Rap.controller then return nil end
+        Rap.client = require(ReplicatedStorage.Shared.Inventory).Client
+        Rap.controller = require(ReplicatedStorage.Controllers.Trading.RAPController)
     end
+    local value = Rap.controller:GetRAP(typ, Rap.client:ItemToKey(typ, { Name = name, IsCustom = false }))
+    return tonumber((tostring(value):gsub(",", "")))
+end
+
+function Rap.get(typ, name, timeout)
     local key = typ .. "|" .. name
     local hit = Rap.cache[key]
     if hit and os.clock() - hit.at < (hit.value and 60 or 15) then return hit.value end
-    local ok, value = pcall(function()
-        return Rap.controller:GetRAP(typ, Rap.client:ItemToKey(typ, { Name = name, IsCustom = false }))
-    end)
-    value = ok and tonumber((tostring(value):gsub(",", ""))) or nil
-    Rap.cache[key] = { value = value, at = os.clock() }
-    return value
+    local job = Rap.jobs[key]
+    if not job then
+        job = {}
+        Rap.jobs[key] = job
+        task.spawn(function()
+            local ok, value = pcall(fetchRap, typ, name)
+            Rap.cache[key] = { value = ok and value or nil, at = os.clock() }
+            Rap.jobs[key] = nil
+            job.done = true
+        end)
+    end
+    -- one shared back-off, so a long queue does not wait once per item on a dead server
+    if timeout and not job.done and os.clock() >= Rap.stalledUntil then
+        local t0 = os.clock()
+        while not job.done and os.clock() - t0 < timeout do task.wait(0.1) end
+        if not job.done then Rap.stalledUntil = os.clock() + 30 end
+    end
+    hit = Rap.cache[key]
+    if hit and os.clock() - hit.at < (hit.value and 60 or 15) then return hit.value end
+    return nil
 end
 -- Pure helpers (checkable without the game) ---------------------------------------
 
@@ -685,7 +704,7 @@ end
 local boothRep, invRep
 
 -- Diagnostics: the last step reached, so a freeze can be located from the Log tab.
-local Trace = { build = "trace-1", stage = "starting", at = os.clock() }
+local Trace = { build = "trace-2", stage = "starting", at = os.clock() }
 function Trace.mark(stage) Trace.stage, Trace.at = stage, os.clock() end
 
 -- WaitReplion can yield past its timeout on some servers, so it runs on its own thread and we
@@ -2199,33 +2218,4 @@ local function scanOnce()
         setStatus("Booth data unreadable")
         return false
     end
-    Trace.mark("scan: reading listings")
-    lastListings = collectListings(data)
-    local seenTypes, names = {}, {}
-    for _, l in ipairs(lastListings) do
-        if not seenTypes[l.type] then seenTypes[l.type] = true; names[#names + 1] = l.type end
-    end
-    table.sort(names)
-    local summary = table.concat(names, ", ")
-    if summary ~= lastTypesSummary then
-        lastTypesSummary = summary
-        log("listing types here:", summary)
-    end
-    return true
-end
-
-local function stopRun(reason)
-    S.running = false
-    saveSettings()
-    updateButtons()
-    refreshQueue()
-    if reason then setStatus(reason) end
-end
-
--- Buttons ------------------------------------------------------------------------------
-
-for name, b in pairs(typeButtons) do
-    b.MouseButton1Click:Connect(function()
-        S.filterType = name
-        listFrame.CanvasPosition = Vector2.new(0, 0)
-    
+    Trace.mark("scan: readin
