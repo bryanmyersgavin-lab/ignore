@@ -684,6 +684,10 @@ end
 
 local boothRep, invRep
 
+-- Diagnostics: the last step reached, so a freeze can be located from the Log tab.
+local Trace = { build = "trace-1", stage = "starting", at = os.clock() }
+function Trace.mark(stage) Trace.stage, Trace.at = stage, os.clock() end
+
 -- WaitReplion can yield past its timeout on some servers, so it runs on its own thread and we
 -- enforce the deadline here. A wait that is still pending is reused, never stacked.
 local replionWaits = {}
@@ -739,6 +743,7 @@ end
 -- Is the game finished loading after a hop? Character, PlayerGui, the booth controller module and
 -- the inventory data must all exist before anything is bought. Returns true, or false + what is missing.
 local function gameReady()
+    Trace.mark("ready check: character and booth controller")
     local lp = Players.LocalPlayer
     local char = lp.Character
     if not (char and char:FindFirstChild("HumanoidRootPart")) then return false, "character" end
@@ -747,6 +752,7 @@ local function gameReady()
     if not (ok and type(api) == "table" and type(api.PurchaseListing) == "function") then
         return false, "booth controller"
     end
+    Trace.mark("ready check: inventory")
     if getTokens() == nil then return false, "inventory" end
     return true
 end
@@ -849,6 +855,7 @@ local function doHop(forced)
 
     local attempts = 0
     while wanted() and attempts < Config.MaxHopAttempts do
+        Trace.mark("hop: fetching servers and teleporting")
         local servers, err = getServers(false)
         if err then log(err) end
         local choice, rank = pickServer(servers, isBlocked, game.JobId, S.hopStart, S.hopFloor)
@@ -2181,6 +2188,7 @@ end
 
 local lastTypesSummary = ""
 local function scanOnce()
+    Trace.mark("scan: waiting for booth data")
     local rep, err = getBoothRep()
     if not rep then
         setStatus(err or "Booths unavailable")
@@ -2191,6 +2199,7 @@ local function scanOnce()
         setStatus("Booth data unreadable")
         return false
     end
+    Trace.mark("scan: reading listings")
     lastListings = collectListings(data)
     local seenTypes, names = {}, {}
     for _, l in ipairs(lastListings) do
@@ -2219,344 +2228,4 @@ for name, b in pairs(typeButtons) do
     b.MouseButton1Click:Connect(function()
         S.filterType = name
         listFrame.CanvasPosition = Vector2.new(0, 0)
-        saveSettings()
-        updateButtons()
-        refreshList()
-    end)
-end
-
-listedBtn.MouseButton1Click:Connect(function()
-    S.listedOnly = not S.listedOnly
-    listFrame.CanvasPosition = Vector2.new(0, 0)
-    saveSettings()
-    renderListedBtn()
-    refreshList()
-end)
-
-searchBox:GetPropertyChangedSignal("Text"):Connect(function()
-    listFrame.CanvasPosition = Vector2.new(0, 0)
-    refreshList()
-end)
-priceBox.FocusLost:Connect(function() readFields(); saveSettings() end)
-countBox.FocusLost:Connect(function() readFields(); saveSettings() end)
-rapBox.FocusLost:Connect(function() readFields(); saveSettings() end)
-
-refreshBtn.MouseButton1Click:Connect(function()
-    boothTries = 0
-    if scanOnce() then
-        refreshList()
-        updateTokensLabel(getTokens())
-        notify("List refreshed", "good")
-    else
-        refreshList()
-        notify("Could not read booths here", "bad")
-    end
-end)
-
-cheapBtn.MouseButton1Click:Connect(function()
-    if Bulk.n > 0 then -- in bulk mode this button is "Clear" (unticks everything)
-        Bulk.clear()
-        renderRows(true)
-        updateSelected()
-        return
-    end
-    if not S.selItem then notify("Pick an item first", "warn") return end
-    local e = findSummary(S.selItem, S.selType)
-    if not e then notify("That item is not listed in this server", "warn") return end
-    priceBox.Text = tostring(e.min)
-    readFields()
-    saveSettings()
-end)
-
-addBtn.MouseButton1Click:Connect(function()
-    readFields()
-    if Bulk.n > 0 then -- bulk: one max price and one quantity for every ticked item
-        if not (curPrice or curRap) then notify("Enter a max price or a % under RAP first", "warn") return end
-        local added, updated, skipped = Bulk.apply(S.items, curPrice, curRap, curCount)
-        Bulk.clear()
-        saveSettings()
-        refreshQueue()
-        renderRows(true)
-        updateSelected()
-        local msg = ("Queued %d new, updated %d: %s each, buy %d each"):format(added, updated, limitText({ maxPrice = curPrice, rapPct = curRap }), curCount)
-        if skipped > 0 then msg = msg .. (" (%d skipped: queue limit %d)"):format(skipped, Config.MaxQueueItems) end
-        notify(msg, skipped > 0 and "warn" or "good")
-        return
-    end
-    if not S.selItem then notify("Pick an item from the list first", "warn") return end
-    if not (curPrice or curRap) then notify("Enter a max price or a % under RAP first", "warn") return end
-    local entry = { type = S.selType, name = S.selItem, maxPrice = curPrice, rapPct = curRap, count = curCount, remaining = curCount }
-    local replaced = upsertItem(S.items, entry)
-    saveSettings()
-    refreshQueue()
-    notify(("%s %s: %s, buy %d"):format(replaced and "Updated" or "Added", displayName(entry.type, entry.name), limitText(entry), curCount), "good")
-end)
-
-resetBtn.MouseButton1Click:Connect(function()
-    for _, e in ipairs(S.items) do e.remaining = e.count end
-    saveSettings()
-    refreshQueue()
-    notify("Progress reset", "warn")
-end)
-
-local clearArmed = false
-clearBtn.MouseButton1Click:Connect(function()
-    if not clearArmed then
-        clearArmed = true
-        clearBtn.Text = "Sure? click again"
-        task.delay(3, function()
-            clearArmed = false
-            if clearBtn.Parent then clearBtn.Text = "Clear all" end
-        end)
-        return
-    end
-    clearArmed = false
-    clearBtn.Text = "Clear all"
-    S.items = {}
-    saveSettings()
-    refreshQueue()
-end)
-
-hopNowBtn.MouseButton1Click:Connect(function()
-    if hop.active then notify("Already hopping", "warn") return end
-    hopNow = true
-    notify("Hop queued", "warn")
-end)
-
-clearVisitedBtn.MouseButton1Click:Connect(function()
-    for id in pairs(visited) do visited[id] = nil end
-    visited[game.JobId] = os.time()
-    hop.cooldown = {}
-    saveVisited(visited)
-    notify("Visited memory cleared", "good")
-end)
-
-copyLogBtn.MouseButton1Click:Connect(function()
-    local clip = setclipboard or toclipboard
-    if not clip then notify("Executor has no setclipboard", "bad") return end
-    local lines = {}
-    for _, e in ipairs(logLines) do lines[#lines + 1] = e.time .. "  " .. e.text end
-    pcall(clip, table.concat(lines, "\n"))
-    notify("Log copied", "good")
-end)
-
-clearLogBtn.MouseButton1Click:Connect(function()
-    for _, r in ipairs(logRows) do r:Destroy() end
-    logRows = {}
-end)
-
-startBtn.MouseButton1Click:Connect(function()
-    if S.running then
-        stopRun("Stopped")
-        setBanner("Stopped", "idle")
-        return
-    end
-    if #S.items == 0 then
-        notify("Add at least one item to the queue first", "warn")
-        showTab("Queue")
-        return
-    end
-    for _, e in ipairs(S.items) do
-        if e.remaining <= 0 then e.remaining = e.count end
-    end
-    S.running = true
-    serverEnteredAt = os.clock()
-    skipIds, notifiedNone, foundNotified, failCounts = {}, false, {}, {}
-    saveSettings()
-    updateButtons()
-    refreshQueue()
-    setBanner("Scanning this server...", "idle")
-    setStatus("Running")
-end)
-
-closeBtn.MouseButton1Click:Connect(function()
-    S.running = false
-    S.closed = true
-    saveSettings()
-    env.WrenchAutoBuyBoot = nil -- closing the window allows an immediate manual re-run
-    alive = false
-    hop.pending = nil
-    for _, c in ipairs(conns) do c:Disconnect() end
-    tween(main, { GroupTransparency = 1 }, 0.18)
-    tween(shellScale, { Scale = 0.96 * fit }, 0.18)
-    tween(rimStroke, { Transparency = 1 }, 0.18)
-    task.delay(0.22, function() screen:Destroy() end)
-end)
-
--- Scanner / buyer ------------------------------------------------------------------------
-
-local function autoStep()
-    if #S.items == 0 then
-        stopRun("Queue is empty, stopped")
-        setBanner("Stopped", "idle")
-        return "idle"
-    end
-    -- never buy (or judge "not found") before the game has finished loading
-    local ready, missing = gameReady()
-    if not ready then
-        readySince = nil
-        waitStart = waitStart or os.clock()
-        serverEnteredAt = os.clock() -- the stay timer only starts once the game is loaded
-        setBanner("Waiting for the game to load...", "warn")
-        setStatus(("Waiting for the game to load (%s)"):format(missing))
-        if S.autoHop and os.clock() - waitStart > Config.LoadTimeoutSeconds then
-            log("game never finished loading, leaving this server")
-            waitStart = nil
-            return "hop"
-        end
-        return "idle"
-    end
-    waitStart = nil
-    if not readySince then
-        readySince = os.clock()
-        serverEnteredAt = os.clock()
-    end
-    if os.clock() - readySince < Config.ReadyGraceSeconds then
-        setBanner("Game loaded, starting...", "idle")
-        return "idle"
-    end
-    if not scanOnce() then
-        setBanner("Not a plaza server", "none")
-        return S.autoHop and "hop" or "idle"
-    end
-    if S.tab == "Browse" then refreshList() end
-    local tokens = getTokens()
-    updateTokensLabel(tokens)
-
-    local myId = Players.LocalPlayer.UserId
-    local foundAny, tried = false, 0
-    local idx = indexListings(lastListings)
-
-    for _, e in ipairs(S.items) do
-        if e.remaining > 0 then
-            local rap = e.rapPct and Rap.get(e.type, e.name) or nil
-            if e.rapPct and not rap then
-                setStatus(("RAP unknown for %s%s"):format(displayName(e.type, e.name),
-                    e.maxPrice and ", using its max price only" or ", skipping it (no max price set)"))
-            end
-            local limit = entryLimit(e, rap)
-            local present = {}
-            if limit then
-                for _, l in ipairs(findCandidates(idx[e.type .. "|" .. e.name] or {}, e, skipIds, myId, limit)) do
-                    if Players:GetPlayerByUserId(l.ownerId) then present[#present + 1] = l end
-                end
-            end
-            if #present > 0 then
-                foundAny = true
-                local msg = ('Found "%s" - buying now...'):format(displayName(e.type, e.name))
-                setBanner(msg, "found")
-                local key = e.type .. "|" .. e.name
-                if not foundNotified[key] then
-                    foundNotified[key] = true
-                    notify(msg, "good")
-                end
-                for _, l in ipairs(present) do
-                    if not S.running or e.remaining <= 0 or tried >= Config.MaxTriesPerScan then break end
-                    if tokens and l.price > tokens then
-                        setBanner(('Found "%s" but you need %s Tokens (you have %s)'):format(displayName(e.type, e.name), tostring(l.price), tostring(tokens)), "warn")
-                    else
-                        tried += 1
-                        local owner = Players:GetPlayerByUserId(l.ownerId)
-                        local ok, a, b = pcall(buyViaGame, owner, l.id)
-                        if ok and a then
-                            skipIds[l.id] = true
-                            e.remaining -= 1
-                            saveSettings()
-                            refreshQueue()
-                            notify(("Bought %s for %s"):format(displayName(e.type, e.name), tostring(l.price)), "good")
-                            setStatus(("Bought %s for %s Tokens (%d left)"):format(displayName(e.type, e.name), tostring(l.price), e.remaining))
-                            tokens = getTokens()
-                            updateTokensLabel(tokens)
-                        else
-                            failCounts[l.id] = (failCounts[l.id] or 0) + 1
-                            if failCounts[l.id] >= Config.MaxBuyRetries then skipIds[l.id] = true end
-                            setStatus(("Buy failed (%d/%d): %s -> %s"):format(failCounts[l.id], Config.MaxBuyRetries,
-                                displayName(e.type, e.name), tostring(ok and b or a)))
-                        end
-                        task.wait(1)
-                    end
-                end
-            end
-        end
-    end
-
-    local anyLeft = false
-    for _, e in ipairs(S.items) do
-        if e.remaining > 0 then anyLeft = true break end
-    end
-    if not anyLeft then
-        notify("Everything bought. Staying in this server.", "good")
-        stopRun("Done: everything in the queue was bought. Staying in this server.")
-        setBanner("All items bought. Staying in this server.", "found")
-        return "idle"
-    end
-
-    if not foundAny then
-        setStatus(("Scanned %d listings, none match your queue"):format(#lastListings))
-        setBanner("Chosen items not found in this server", "none")
-        if not notifiedNone then
-            notifiedNone = true
-            notify("Chosen items not found in this server", "warn")
-        end
-    end
-
-    if tried == 0 and S.autoHop and (os.clock() - serverEnteredAt) >= S.staySeconds then
-        return "hop"
-    end
-    return "idle"
-end
-
--- Main ------------------------------------------------------------------------------------
-
-priceBox.Text = S.priceText
-countBox.Text = S.countText
-rapBox.Text = S.rapText
-readFields()
-updateButtons()
-refreshQueue()
-refreshList()
-showTab(S.tab, true)
-updateChrome()
-
-task.spawn(function()
-    while current() do
-        updateChrome()
-        task.wait(0.5)
-    end
-end)
-
-task.spawn(function()
-    task.wait(Config.SettleSeconds)
-    if not current() then return end
-    serverEnteredAt = os.clock()
-    -- an error here must not kill the main loop
-    local okFirst, firstErr = pcall(function()
-        local scanned = scanOnce()
-        refreshList()
-        if scanned then updateTokensLabel(getTokens()) end
-    end)
-    if not okFirst then log("first scan error:", tostring(firstErr)) end
-    setStatus(S.running and "Resumed after hop" or "Ready. Add items to the queue, then press Start.")
-    if S.running then setBanner("Scanning this server...", "idle") end
-    while current() do
-        if hopNow then
-            hopNow = false
-            doHop(true)
-            serverEnteredAt = os.clock()
-        elseif S.running then
-            local okStep, result = pcall(autoStep)
-            if not okStep then
-                setStatus("autoStep error: " .. tostring(result))
-                result = "idle"
-            end
-            if result == "hop" and S.running then
-                doHop(false)
-                serverEnteredAt = os.clock()
-            end
-        end
-        task.wait(Config.ScanInterval)
-    end
-end)
-end
-
-buildGui()
+    
